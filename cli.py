@@ -3,6 +3,7 @@
 
 Commands:
   python cli.py check-env
+  python cli.py serve-ui [--host 127.0.0.1] [--port 8788] [--no-browser] [--token SECRET]
   python cli.py selftest
   python cli.py run-video --video samples/0.mp4 [--mode auto|preview] [--grid 3x2]
   python cli.py run-batch --input-dir samples [--concurrency 4] [--mode auto|preview]
@@ -26,15 +27,17 @@ if str(ROOT) not in sys.path:
 
 from engines.cut import load_settings, selftest as cut_selftest
 from engines.probe import check_deps
-from pipeline.asr_service import create_asr_service
+from pipeline.asr_service import create_asr_service, resolve_asr
 from pipeline.config import load_config
 from pipeline.llm_client import DeepSeekClient
+from pipeline.output_access import OutputDirectoryError, output_status, require_writable_output
 from pipeline.runner import run_batch, run_single_video
 
 
 def cmd_check_env(args) -> int:
     cfg = load_config(args.config)
     deps = check_deps()
+    effective, note = resolve_asr(cfg)
     pkgs = {}
     for mod in ("httpx", "PIL", "numpy", "yaml", "funasr", "modelscope", "torch", "faster_whisper", "psutil"):
         try:
@@ -49,19 +52,22 @@ def cmd_check_env(args) -> int:
         "deepseek_api_key_set": bool(cfg.deepseek_api_key),
         "deepseek_base_url": cfg.deepseek_base_url,
         "deepseek_model": cfg.deepseek_model,
-        "asr_backend": cfg.asr_backend,
+        "asr_backend": effective.asr_backend,
+        "asr_note": note,
         "output_root": str(cfg.output_root),
+        "output_access": output_status(cfg.output_root),
         "packages": pkgs,
         "media_deps": deps,
     }
     print(json.dumps(rep, ensure_ascii=False, indent=2))
     ready = (
         deps.get("ok")
+        and rep["output_access"]["ok"]
         and rep["workflow_ssot_exists"]
         and rep["deepseek_api_key_set"]
         and pkgs["httpx"] != "MISSING"
         and pkgs["PIL"] != "MISSING"
-        and (pkgs["funasr"] != "MISSING" if cfg.asr_backend == "funasr" else pkgs["faster_whisper"] != "MISSING")
+        and (pkgs["funasr"] != "MISSING" if effective.asr_backend == "funasr" else pkgs["faster_whisper"] != "MISSING")
     )
     print("\n=> %s" % ("READY" if ready else "NOT_READY"))
     return 0 if ready else 1
@@ -87,6 +93,7 @@ def cmd_run_video(args) -> int:
 
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = Path(args.out) if args.out else (cfg.output_root / f"{video.stem}-{ts}")
+    require_writable_output(out_dir if args.out else cfg.output_root)
 
     async def _go():
         asr = create_asr_service(cfg)
@@ -116,6 +123,7 @@ def cmd_run_batch(args) -> int:
         print(json.dumps({"ok": False, "error": f"no videos found in {in_dir}"}, ensure_ascii=False))
         return 2
 
+    require_writable_output(Path(args.out) if args.out else cfg.output_root)
     results = asyncio.run(run_batch(
         videos,
         Path(args.out) if args.out else None,
@@ -142,6 +150,7 @@ def cmd_eval_grid(args) -> int:
 
     grids = [g.strip() for g in args.grids.split(",") if g.strip()]
     gt_dir = Path(args.gt_dir) if args.gt_dir else (ROOT / "eval" / "ground_truth")
+    require_writable_output(Path(args.out) if args.out else cfg.output_root)
     report = asyncio.run(run_grid_benchmark(
         videos, grids, cfg,
         gt_dir=gt_dir if gt_dir.is_dir() else None,
@@ -151,10 +160,22 @@ def cmd_eval_grid(args) -> int:
     return 0
 
 
+def cmd_ui(args):
+    from web_ui.server import serve
+    return serve(args)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="video-trim-workbench 2000/day batch pipeline CLI")
     ap.add_argument("--config", help="path to pipeline.yaml (default: config/pipeline.yaml)")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ui = sub.add_parser("serve-ui", help="start local video workbench")
+    ui.add_argument("--host", choices=("127.0.0.1", "localhost", "0.0.0.0"), default="127.0.0.1")
+    ui.add_argument("--port", type=int, default=8788)
+    ui.add_argument("--token", default="")
+    ui.add_argument("--no-browser", action="store_true")
+    ui.set_defaults(func=cmd_ui)
 
     p_env = sub.add_parser("check-env", help="verify Python, FFmpeg, GPU/NVENC, FunASR, and API key")
     p_env.set_defaults(func=cmd_check_env)
@@ -190,7 +211,11 @@ def main() -> int:
     p_ev.set_defaults(func=cmd_eval_grid)
 
     args = ap.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except OutputDirectoryError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
 
 
 if __name__ == "__main__":

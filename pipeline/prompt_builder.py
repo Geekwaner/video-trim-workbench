@@ -21,6 +21,12 @@ VALID_DECISIONS = {"cut", "review"}
 VALID_REGIONS = {
     "top_left", "top_right", "bottom_left", "bottom_right",
     "center", "subtitle_bar", "full_frame",
+    "top_center", "bottom_center", "center_left", "center_right",
+}
+REGION_ALIASES = {
+    "left_center": "center_left", "left_middle": "center_left", "left": "center_left",
+    "right_center": "center_right", "right_middle": "center_right", "right": "center_right",
+    "center_upper": "top_center", "center_lower": "bottom_center",
 }
 
 INJECTION_GUARD = (
@@ -186,7 +192,31 @@ class PromptBuilder:
         return self.build_coarse_vision_messages(sheet)
 
 
+def sheet_constraints(sheet: SheetMeta, edge_type: str = "") -> str:
+    anchors = "、".join(f"#{c.cell_index}={c.frame_id}" for c in sheet.cells)
+    rules = f"本图有效编号仅限 {anchors}。只输出一个 JSON 对象。decision 仅限 cut 或 review。"
+    if edge_type:
+        return rules + (
+            f"edge_type 必须是 {edge_type}。all_hit 和 none_hit 必须是互斥的布尔值。"
+            "全未命中时设 none_hit=true、boundary_frame_id=null，不新增裁剪。"
+            "全命中时设 all_hit=true，起点取首帧，终点取尾帧。"
+        )
+    return rules + "region 仅限 " + "、".join(sorted(VALID_REGIONS)) + "。"
+
+
 # ---------- Strict Post-Response Anchor Validators ----------
+
+def _frame_id(sheet: SheetMeta, value: Any) -> Optional[str]:
+    """Tolerate zero padding only, never a different frame number or source."""
+    if not isinstance(value, str):
+        return None
+    if sheet.cell_by_frame_id(value) is not None:
+        return value
+    if value[:1] not in ("s", "f") or not value[1:].isascii() or not value[1:].isdigit():
+        return None
+    normalized = value[0] + (value[1:].lstrip("0") or "0").zfill(6)
+    return normalized if sheet.cell_by_frame_id(normalized) is not None else None
+
 
 def validate_early_exit_response(data: Any, sheet: SheetMeta) -> Tuple[bool, str]:
     if not isinstance(data, dict):
@@ -223,18 +253,22 @@ def validate_coarse_response(data: Any, sheet: SheetMeta) -> Tuple[bool, str]:
         cell = sheet.cell_by_index(h["cell_index"])
         if cell is None:
             return False, f"hits[{i}].cell_index={h['cell_index']} out of range (1..{len(sheet.cells)})"
-        if cell.frame_id != h["frame_id"]:
+        if cell.frame_id != _frame_id(sheet, h["frame_id"]):
             return False, f"hits[{i}] frame_id={h['frame_id']} does not match cell #{h['cell_index']} ({cell.frame_id})"
+        h["frame_id"] = cell.frame_id
+        if not all(isinstance(h[k], str) for k in ("category", "decision", "region", "evidence")):
+            return False, f"hits[{i}] category, decision, region and evidence must be strings"
         if h["category"] not in VALID_CATEGORIES:
             return False, f"hits[{i}] invalid category: {h['category']}"
         if h["decision"] not in VALID_DECISIONS:
             return False, f"hits[{i}] invalid decision: {h['decision']}"
+        h["region"] = REGION_ALIASES.get(h["region"], h["region"])
         if h["region"] not in VALID_REGIONS:
             return False, f"hits[{i}] invalid region: {h['region']}"
     return True, "ok"
 
 
-def validate_refine_response(data: Any, sheet: SheetMeta) -> Tuple[bool, str]:
+def validate_refine_response(data: Any, sheet: SheetMeta, edge_type: str = "") -> Tuple[bool, str]:
     if not isinstance(data, dict):
         return False, "response must be a JSON object"
     for req in ("edge_type", "boundary_frame_id", "all_hit", "none_hit", "decision", "reason"):
@@ -242,12 +276,31 @@ def validate_refine_response(data: Any, sheet: SheetMeta) -> Tuple[bool, str]:
             return False, f"missing required key: {req}"
     if data["edge_type"] not in ("start_edge", "end_edge"):
         return False, f"invalid edge_type: {data['edge_type']}"
-    if data["decision"] not in VALID_DECISIONS:
-        return False, f"invalid decision: {data['decision']}"
+    if edge_type and data["edge_type"] != edge_type:
+        return False, f"edge_type must be {edge_type}"
+    all_hit, none_hit = data["all_hit"], data["none_hit"]
+    if type(all_hit) is not bool or type(none_hit) is not bool or (all_hit and none_hit):
+        return False, "all_hit and none_hit must be booleans and cannot both be true"
     bfid = data["boundary_frame_id"]
-    if not data["none_hit"]:
-        if not isinstance(bfid, str) or sheet.cell_by_frame_id(bfid) is None:
+    if none_hit:
+        if bfid is not None:
+            return False, "none_hit requires boundary_frame_id=null"
+        # No edge on this sheet. The caller retains the original coarse decision.
+        if data["decision"] in ("none", "keep", "no_cut", "no_hit"):
+            return True, "ok"
+    else:
+        fid = _frame_id(sheet, bfid)
+        if fid is None:
             return False, f"boundary_frame_id={bfid!r} not found in sheet_meta"
+        data["boundary_frame_id"] = fid
+        if all_hit:
+            expected = sheet.cells[0 if data["edge_type"] == "start_edge" else -1].frame_id
+            if fid != expected:
+                return False, f"all_hit requires boundary_frame_id={expected}"
+            if data["decision"] == "all_hit":
+                return True, "ok"
+    if not isinstance(data["decision"], str) or data["decision"] not in VALID_DECISIONS:
+        return False, f"invalid decision: {data['decision']}"
     return True, "ok"
 
 

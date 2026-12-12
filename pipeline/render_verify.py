@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,11 +29,12 @@ from engines.cut import (
 )
 from engines.probe import probe_video
 from .config import PipelineConfig
+from .logging_hub import emit
 from .llm_client import DeepSeekClient, Priority, ValidationExhaustedError
 from .models import Finding, ScanCoverage
 from .plan_engine import build_cut_plan
 from .preprocess import extract_window_sheets
-from .prompt_builder import PromptBuilder, validate_coarse_response
+from .prompt_builder import PromptBuilder, sheet_constraints, validate_coarse_response
 
 
 async def _targeted_visual_verify(
@@ -50,9 +52,11 @@ async def _targeted_visual_verify(
     """
     cleaned_probe = probe_video(str(cleaned_mp4), timeout=int(cfg.subprocess_timeouts_sec.get("probe", 15)))
     cleaned_dur = int(cleaned_probe.get("source_duration_ms") or time_map.get("cleaned_duration_ms") or 0)
-    verify_dir = work_dir / f"verify_p{pass_num}"
+    # A later manual edit may shorten the output. Isolate previous frame files.
+    verify_dir = work_dir / f"verify_p{pass_num}_{time.time_ns()}"
 
     all_sheets = []
+    incomplete: List[List[int]] = []
     # 1. High-density sheets around every splice point
     for idx, sp_ms in enumerate(time_map.get("splice_points_ms") or []):
         s_ms = max(0, int(sp_ms) - cfg.verify_splice_pad_ms)
@@ -61,6 +65,8 @@ async def _targeted_visual_verify(
             cleaned_mp4, cleaned_probe, s_ms, e_ms, cfg.verify_splice_fps,
             verify_dir, f"splice_{idx:02d}", cfg,
         )
+        if not sheets:
+            incomplete.append([s_ms, e_ms])
         all_sheets.extend(sheets)
 
     # 2. Low-rate full-output spot check (0.5 fps)
@@ -69,10 +75,11 @@ async def _targeted_visual_verify(
             cleaned_mp4, cleaned_probe, 0, cleaned_dur, cfg.verify_full_fps,
             verify_dir, "spot_full", cfg,
         )
+        if not spot_sheets:
+            incomplete.append([0, cleaned_dur])
         all_sheets.extend(spot_sheets)
 
     residuals: List[Tuple[int, int, str]] = []
-    incomplete: List[List[int]] = []
 
     async def _check_sheet(sh) -> None:
         msgs = prompt_builder.build_verify_vision_messages(sh)
@@ -80,6 +87,7 @@ async def _targeted_visual_verify(
             res = await llm_client.call_json_with_validation(
                 msgs,
                 lambda d, s=sh: validate_coarse_response(d, s),
+                format_hint=sheet_constraints(sh),
                 priority=Priority.VERIFY,
                 cache_tag=f"verify_p{pass_num}:{sh.sheet_id}",
                 use_cache=False,  # Output verification must never reuse stale cache
@@ -91,6 +99,9 @@ async def _targeted_visual_verify(
         for h in res.get("hits") or []:
             cell = sh.cell_by_index(int(h["cell_index"]))
             if cell is None:
+                continue
+            if h["decision"] == "review":
+                incomplete.append([cell.cover_start_ms, cell.cover_end_ms])
                 continue
             residuals.append((
                 cell.cover_start_ms,
@@ -127,13 +138,17 @@ async def render_and_verify_loop(
 
     plan = initial_plan
     extra_deletes: List[Tuple[int, int, str]] = []
+    if "manual_edits" in initial_plan:
+        # The reviewer edited buffered intervals. Never reapply rejected raw hits.
+        extra_deletes.extend((d["start_ms"], d["end_ms"], d["reason"])
+                             for d in initial_plan["delete_intervals"])
     history: List[Dict[str, Any]] = []
 
     for pass_num in range(1, max_passes + 1):
         ev = evaluate_plan(plan, settings, probe_info=probe_info, confirm_high_removal=user_confirmed)
         if not ev["valid"] or not ev["can_render"]:
             return {
-                "qa_status": plan.get("qa_status", "needs_review"),
+                "qa_status": "no_content" if not plan.get("keep_intervals") else "needs_review",
                 "passes": pass_num,
                 "cleaned_mp4": None,
                 "verify_history": history,
@@ -144,6 +159,8 @@ async def render_and_verify_loop(
         if out_mp4.exists():
             out_mp4.unlink()
 
+        emit("cut_nvenc", f"第 {pass_num} 轮渲染", removed_fraction=plan["removed_fraction"])
+        started = time.monotonic()
         rr = await asyncio.to_thread(
             cut_render,
             str(video),
@@ -168,6 +185,11 @@ async def render_and_verify_loop(
                 "verify_history": history,
             }
 
+        if rr.get("fallback_to_cpu"):
+            emit("cut_nvenc", f"已改用 CPU 渲染 · {rr['fallback_reason']}", "WARN")
+        emit("cut_nvenc", f"渲染完成 · {rr.get('encoder')}", elapsed_ms=int((time.monotonic()-started)*1000))
+        emit("verify", "开始音画校验与视觉复检")
+        started = time.monotonic()
         time_map = rr.get("time_map") or {}
         hard_v = await asyncio.to_thread(
             cut_verify,
@@ -207,6 +229,8 @@ async def render_and_verify_loop(
             },
         }
         history.append(pass_rec)
+        emit("verify", f"复检 {sheets_checked} 张，残留 {len(residuals)} 处，未覆盖 {len(verify_incomplete)} 处",
+             "WARN" if residuals or verify_incomplete else "INFO", int((time.monotonic()-started)*1000))
 
         if not residuals and not verify_incomplete:
             final_mp4 = run_dir / "cleaned.mp4"
@@ -255,6 +279,7 @@ async def render_and_verify_loop(
             }
 
         vis_buf = int(settings.get("visual_buffer_ms", 250))
+        emit("verify", "映射残留区间并修补裁剪计划", "WARN")
         for r_start, r_end, r_reason in residuals:
             for src_s, src_e in map_cleaned_interval_to_source(time_map, r_start, r_end):
                 extra_deletes.append((src_s - vis_buf, src_e + vis_buf, r_reason))
@@ -264,6 +289,13 @@ async def render_and_verify_loop(
             mode="auto", user_confirmed=user_confirmed,
             extra_delete_intervals=extra_deletes, pass_num=pass_num + 1,
         )
+        if "manual_edits" in initial_plan:
+            plan["findings"] = initial_plan["findings"]
+            plan["manual_edits"] = initial_plan["manual_edits"] + [
+                {"start_ms": max(0, s), "end_ms": min(plan["source_duration_ms"], e),
+                 "decision": "cut", "reason": reason}
+                for s, e, reason in extra_deletes[len(initial_plan["delete_intervals"]):]
+            ]
         (run_dir / "cut-plan.json").write_text(
             json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
         )

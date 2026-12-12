@@ -3,7 +3,7 @@
 
 paths:
   workflow_ssot: "remove-commerce-overlays/references/workflow.json"
-  output_root: "runs"               # 可由环境变量 RCO_OUTPUT_DIR 覆盖
+  output_root: "D:\\裁剪导出"               # 可由环境变量 RCO_OUTPUT_DIR 覆盖
   cache_root: ".cache/pipeline"     # API 响应缓存与 ASR 原始结果缓存
 
 deepseek:

@@ -10,14 +10,18 @@ Features:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import tempfile
 import threading
+import wave
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import PipelineConfig
+from .logging_hub import emit
 from .models import Utterance, WordSpan
 
 
@@ -98,6 +102,7 @@ class BaseASRService:
     ) -> Dict[str, Any]:
         """Transcribe every confirmed audio track and write compact transcript.json."""
         audio_tracks = list(probe_info.get("audio_tracks") or [])
+        emit("asr", f"{self.backend_name} · {len(audio_tracks)} 条音轨")
         if not audio_tracks:
             rep = {
                 "status": "no_audio_tracks",
@@ -131,6 +136,7 @@ class BaseASRService:
                         "utterances": [u.to_dict() for u in utts],
                     })
                 except Exception as exc:
+                    emit("asr", f"{tid} 转写失败：{exc}", "ERROR")
                     results.append({
                         "track_id": tid,
                         "status": "failed",
@@ -297,8 +303,13 @@ class FasterWhisperService(BaseASRService):
             if self._model is not None:
                 return self._model
             from faster_whisper import WhisperModel  # type: ignore
-            from engines._runtime import cached_model_path, select_asr_device
-            device, compute_type, _ = select_asr_device(hwaccel_mode=self.cfg.hwaccel)
+            from engines._runtime import cached_model_path, prepare_cuda_runtime, select_asr_device
+            if self.cfg.asr_device == "cuda:0":
+                prepare_cuda_runtime()
+                device, compute_type = "cuda", "float16"
+            else:
+                mode = "cpu" if self.cfg.asr_device == "cpu" else self.cfg.hwaccel
+                device, compute_type, _ = select_asr_device(hwaccel_mode=mode)
             mpath = cached_model_path(self.cfg.whisper_model) or self.cfg.whisper_model
             self._model = WhisperModel(str(mpath), device=device, compute_type=compute_type)
             return self._model
@@ -328,7 +339,15 @@ class FasterWhisperService(BaseASRService):
             }
             if self.cfg.whisper_vad_filter:
                 kwargs["vad_parameters"] = {"threshold": self.cfg.whisper_vad_threshold}
-            segments, _ = model.transcribe(str(wav_path), **kwargs)
+            # The preprocessor already emits mono PCM16 at Whisper's native rate.
+            # Feed samples directly to avoid a second decode (and PyAV version coupling).
+            import numpy as np
+            with wave.open(str(wav_path), "rb") as stream:
+                if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, 16000):
+                    raise ValueError("Whisper 输入必须为单声道 16 kHz PCM16")
+                pcm = stream.readframes(stream.getnframes())
+            audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+            segments, _ = model.transcribe(audio, **kwargs)
             seg_list = list(segments)
 
         utts: List[Utterance] = []
@@ -353,7 +372,33 @@ class FasterWhisperService(BaseASRService):
         return utts, "stored" if self.cfg.asr_cache_enabled else "disabled"
 
 
+def resolve_asr(cfg: PipelineConfig) -> tuple[PipelineConfig, str]:
+    """Use a local fallback only when the preferred backend/model isn't installed."""
+    from engines._runtime import cached_model_path
+
+    if cfg.asr_backend == "funasr":
+        missing = [m for m in ("funasr", "torch", "torchaudio", "modelscope")
+                   if importlib.util.find_spec(m) is None]
+        if not missing:
+            return cfg, ""
+        reason = "未安装 " + "、".join(missing)
+    else:
+        if cached_model_path(cfg.whisper_model):
+            return cfg, ""
+        reason = f"本地未找到 Whisper {cfg.whisper_model}"
+
+    if importlib.util.find_spec("faster_whisper") is not None:
+        for model in (cfg.whisper_model, "base"):
+            if cached_model_path(model):
+                effective = replace(cfg, asr_backend="faster_whisper", whisper_model=model, asr_device="cpu")
+                return effective, f"{reason}，已切换至本地 faster-whisper {model}（CPU）"
+    return cfg, ""
+
+
 def create_asr_service(cfg: PipelineConfig) -> BaseASRService:
+    cfg, note = resolve_asr(cfg)
+    if note:
+        emit("asr", note, "WARN")
     if cfg.asr_backend == "faster_whisper":
         return FasterWhisperService(cfg)
     return FunASRService(cfg)

@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -488,8 +489,15 @@ def render(
     fallback_reason = None
     seg_timeout = int(timeouts.get("segment", 90))
 
-    if enc_spec.get("hardware") and enc_spec.get("codec") == "h264_nvenc":
-        with NvencSlotLock(max_slots=nvenc_max_slots):
+    # A lock failure must never start an unguarded NVENC session. Reuse the CPU retry path.
+    err = None
+    with ExitStack() as stack:
+        if enc_spec.get("hardware") and enc_spec.get("codec") == "h264_nvenc":
+            try:
+                stack.enter_context(NvencSlotLock(max_slots=nvenc_max_slots))
+            except OSError as exc:
+                fallback_reason = "NVENC slot unavailable: %s" % exc
+        if not fallback_reason:
             segs, err = _render_segments(
                 video, keeps, seg_dir, maps, enc, enc_spec,
                 source_start_ms=source_start_ms,
@@ -498,19 +506,10 @@ def render(
                 audio_edge_fade_ms=audio_edge_fade_ms,
                 timeout_sec=seg_timeout,
             )
-    else:
-        segs, err = _render_segments(
-            video, keeps, seg_dir, maps, enc, enc_spec,
-            source_start_ms=source_start_ms,
-            source_duration_ms=source_duration_ms,
-            has_audio=has_audio,
-            audio_edge_fade_ms=audio_edge_fade_ms,
-            timeout_sec=seg_timeout,
-        )
 
-    if err and enc_spec.get("hardware"):
+    if (err or fallback_reason) and enc_spec.get("hardware"):
         fallback_to_cpu = True
-        fallback_reason = "segment %d failed with %s: %s" % (
+        fallback_reason = fallback_reason or "segment %d failed with %s: %s" % (
             err["index"], enc_spec["codec"], err["error"][-240:]
         )
         cpu_spec = build_video_encode_spec("libx264", enc)

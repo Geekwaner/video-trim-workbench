@@ -424,6 +424,7 @@ class NvencSlotLock:
         self.lock_dir.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.wait_timeout_sec
         while True:
+            denied = []
             for slot in range(self.max_slots):
                 lock_path = self.lock_dir / ("slot_%02d.lock" % slot)
                 fh = None
@@ -436,6 +437,8 @@ class NvencSlotLock:
                         self._fh = fh
                         self._slot_id = slot
                         return slot
+                except PermissionError as exc:
+                    denied.append(exc)
                 except OSError:
                     pass
                 if fh is not None:
@@ -443,6 +446,8 @@ class NvencSlotLock:
                         fh.close()
                     except OSError:
                         pass
+            if len(denied) == self.max_slots:
+                raise denied[0]
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     "Timed out waiting for NVENC slot (%d slots busy for %.1fs)"

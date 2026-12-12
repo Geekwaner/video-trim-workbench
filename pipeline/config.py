@@ -142,6 +142,8 @@ def _resolve_path(raw: str, base: Path) -> Path:
 
 
 def load_config(config_path: Optional[str | Path] = None) -> PipelineConfig:
+    from web_ui.secrets_store import load
+    load()
     yaml_path = Path(config_path) if config_path else DEFAULT_PIPELINE_YAML
     raw = _load_yaml(yaml_path)
     cfg = PipelineConfig()
@@ -157,17 +159,18 @@ def load_config(config_path: Optional[str | Path] = None) -> PipelineConfig:
     # Env overrides
     if os.environ.get("RCO_OUTPUT_DIR"):
         cfg.output_root = Path(os.environ["RCO_OUTPUT_DIR"]).resolve()
-    if os.environ.get("DEEPSEEK_BASE_URL"):
-        cfg.deepseek_base_url = os.environ["DEEPSEEK_BASE_URL"].strip().rstrip("/")
-
     # Load SSOT workflow.json
+    if cfg.workflow_ssot_path == DEFAULT_WORKFLOW_SSOT and not cfg.workflow_ssot_path.is_file():
+        sibling = WORKSPACE_ROOT.parent / DEFAULT_WORKFLOW_SSOT.relative_to(WORKSPACE_ROOT)
+        if sibling.is_file():
+            cfg.workflow_ssot_path = sibling
     if cfg.workflow_ssot_path.is_file():
         ssot = json.loads(cfg.workflow_ssot_path.read_text(encoding="utf-8"))
         cfg.workflow_rules = ssot.get("rules") or {}
         cfg.workflow_settings = ssot.get("settings") or {}
 
     ds = raw.get("deepseek") or {}
-    cfg.deepseek_base_url = str(ds.get("base_url", cfg.deepseek_base_url)).rstrip("/")
+    cfg.deepseek_base_url = (os.getenv("DEEPSEEK_BASE_URL") or ds.get("base_url", cfg.deepseek_base_url)).strip().rstrip("/")
     cfg.deepseek_model = str(ds.get("model", cfg.deepseek_model))
     cfg.deepseek_api_key_env = str(ds.get("api_key_env", cfg.deepseek_api_key_env))
     cfg.deepseek_max_concurrency = int(ds.get("max_concurrency", cfg.deepseek_max_concurrency))
@@ -189,7 +192,7 @@ def load_config(config_path: Optional[str | Path] = None) -> PipelineConfig:
     cfg.funasr_speech_noise_thres = float(fa.get("speech_noise_thres", cfg.funasr_speech_noise_thres))
     cfg.funasr_low_energy_fallback_thres = float(fa.get("low_energy_fallback_thres", cfg.funasr_low_energy_fallback_thres))
     cfg.funasr_batch_size_s = int(fa.get("batch_size_s", cfg.funasr_batch_size_s))
-    if fa.get("hotwords"):
+    if "hotwords" in fa:
         cfg.funasr_hotwords = list(fa["hotwords"])
     fw = asr.get("faster_whisper") or {}
     cfg.whisper_model = str(fw.get("model", cfg.whisper_model))

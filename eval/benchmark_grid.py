@@ -20,7 +20,8 @@ from engines.cut import merge
 from pipeline.asr_service import create_asr_service
 from pipeline.config import PipelineConfig
 from pipeline.llm_client import DeepSeekClient
-from pipeline.runner import run_single_video
+from pipeline.runner import output_names, run_single_video
+from pipeline.logging_hub import scope, emit
 
 
 def _interval_iou(
@@ -83,6 +84,7 @@ async def run_grid_benchmark(
     *,
     gt_dir: Optional[Path] = None,
     out_dir: Optional[Path] = None,
+    dispatch=None,
 ) -> Dict[str, Any]:
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     root = Path(out_dir) if out_dir else (cfg.output_root / f"eval-grid-{ts}")
@@ -91,6 +93,7 @@ async def run_grid_benchmark(
     asr_service = create_asr_service(cfg)
     grid_summaries: Dict[str, Any] = {}
     baseline_deletes: Dict[str, List[Tuple[int, int]]] = {}
+    names = output_names(video_paths)
 
     for grid in grids:
         grid_dir = root / f"grid_{grid}"
@@ -100,20 +103,26 @@ async def run_grid_benchmark(
 
         async with DeepSeekClient(cfg) as llm_client:
             for vp in video_paths:
-                v_out = grid_dir / vp.stem
-                res = await run_single_video(
-                    vp, v_out, cfg, llm_client, asr_service,
-                    grid_override=grid, mode="preview",
-                )
+                if dispatch and not await dispatch():
+                    return {"stopped": True}
+                v_out = grid_dir / names[vp]
+                with scope(root=root):
+                    emit("runner", f"评测 {grid} · {vp.name}")
+                    res = await run_single_video(
+                        vp, v_out, cfg, llm_client, asr_service,
+                        grid_override=grid, mode="preview",
+                    )
+                if res.qa_status in ("blocked", "failed"):
+                    raise RuntimeError(res.error or "样片处理失败，无法计算指标")
                 plan_deletes: List[Tuple[int, int]] = []
                 if res.cut_plan_path and Path(res.cut_plan_path).is_file():
                     pl = json.loads(Path(res.cut_plan_path).read_text(encoding="utf-8"))
                     plan_deletes = [(int(d["start_ms"]), int(d["end_ms"])) for d in pl.get("delete_intervals") or []]
                 if grid == grids[0]:
-                    baseline_deletes[vp.stem] = plan_deletes
+                    baseline_deletes[vp.name] = plan_deletes
 
                 gt = _load_ground_truth(gt_dir, vp.stem)
-                ref = gt if gt is not None else baseline_deletes.get(vp.stem, [])
+                ref = gt if gt is not None else baseline_deletes.get(vp.name, [])
                 ref_type = "ground_truth" if gt is not None else f"baseline({grids[0]})"
                 recall, prec, hit_n, total_n = _event_recall_precision(plan_deletes, ref)
                 iou = _interval_iou(plan_deletes, ref)

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import PipelineConfig
+from .logging_hub import emit
 from .llm_client import DeepSeekClient, Priority, ValidationExhaustedError
 from .models import Finding, SheetMeta
 from .preprocess import (
@@ -20,6 +21,7 @@ from .preprocess import (
 )
 from .prompt_builder import (
     PromptBuilder,
+    sheet_constraints,
     validate_coarse_response,
     validate_early_exit_response,
     validate_refine_response,
@@ -176,7 +178,7 @@ async def _refine_single_edge(
             work_dir / "refine_sheets", prefix, cfg, roi_region=roi,
         )
         if not sheets:
-            return fallback_ms, decision, True
+            return fallback_ms, "review", False
 
         # Ask model on the primary boundary sheet (for +-1s @ 12fps, ~12-16 frames -> 2-3 sheets)
         target_sheet = sheets[0] if edge_type == "start_edge" else sheets[-1]
@@ -190,7 +192,8 @@ async def _refine_single_edge(
         try:
             res = await llm_client.call_json_with_validation(
                 msgs,
-                lambda d, sh=target_sheet: validate_refine_response(d, sh),
+                lambda d, sh=target_sheet: validate_refine_response(d, sh, edge_type),
+                format_hint=sheet_constraints(target_sheet, edge_type),
                 priority=Priority.REFINE,
                 cache_tag=f"refine:{prefix}:{target_sheet.sheet_id}",
             )
@@ -235,6 +238,7 @@ async def run_vision_funnel(
     incomplete_intervals: List[List[int]] = []
 
     # Stage 0: Early Exit for always-on overlays
+    emit("vision_funnel", f"视觉检测 · {len(preprocess_res.sheets)} 张粗扫拼图")
     if cfg.early_exit_enabled:
         always_on = await _run_early_exit_probe(
             video, probe_info, work_dir, llm_client, prompt_builder, cfg
@@ -269,6 +273,7 @@ async def run_vision_funnel(
             res = await llm_client.call_json_with_validation(
                 msgs,
                 lambda d, sh=sheet: validate_coarse_response(d, sh),
+                format_hint=sheet_constraints(sheet),
                 priority=Priority.COARSE,
                 cache_tag=f"{stage_tag}:{sheet.sheet_id}",
             )
@@ -291,6 +296,7 @@ async def run_vision_funnel(
             ))
 
     await asyncio.gather(*[_scan_sheet(sh, "coarse") for sh in preprocess_res.sheets])
+    emit("vision_funnel", f"粗扫完成，命中 {len(raw_hits)} 格")
 
     # Stage 1B: Check overlay_watch <1s flash windows not already hit by coarse scan
     flash_sheets_scanned = 0

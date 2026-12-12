@@ -14,5 +14,5 @@ modelscope>=1.18
 torch>=2.1
 torchaudio>=2.1
 
-# 可选备用 ASR 后端（仅当 config/pipeline.yaml 中 asr.backend=faster_whisper 时需要）
+# 可选备用 ASR（FunASR 依赖缺失时，优先使用本地已有的 Whisper 模型）
 # faster-whisper>=1.0

@@ -21,3 +21,4 @@ runs/
 venv/
 samples/
 
+.secrets/

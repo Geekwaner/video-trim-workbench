@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import PipelineConfig
+from .logging_hub import emit, redact
 
 
 class Priority:
@@ -180,6 +181,7 @@ class DeepSeekClient:
                 try:
                     resp = await self._client.post(self._endpoint, headers=headers, json=body)
                 except Exception as exc:
+                    emit("deepseek_api", f"网络异常 {exc}，重试 {attempt}/{self.cfg.deepseek_max_retries}", "WARN")
                     last_err = exc
                     self.retries_5xx += 1
                     if attempt >= self.cfg.deepseek_max_retries:
@@ -194,6 +196,7 @@ class DeepSeekClient:
                 ct = int(usage.get("completion_tokens") or 0)
                 self.prompt_tokens += pt
                 self.completion_tokens += ct
+                emit("deepseek_api", f"请求完成 · {pt + ct} tokens", "DEBUG", tokens=pt + ct)
                 content = payload["choices"][0]["message"]["content"]
                 return content, {"prompt_tokens": pt, "completion_tokens": ct}
 
@@ -203,7 +206,8 @@ class DeepSeekClient:
                 backoff = float(retry_after) if (retry_after and retry_after.isdigit()) else min(
                     20.0, (2 ** attempt) + random.uniform(0.2, 1.0)
                 )
-                last_err = RuntimeError(f"HTTP 429: {resp.text[:300]}")
+                last_err = RuntimeError(f"HTTP 429: {redact(resp.text)[:300]}")
+                emit("deepseek_api", f"HTTP 429 · 重试退避 {backoff:.1f}s", "WARN")
                 if attempt >= self.cfg.deepseek_max_retries:
                     raise last_err
                 await asyncio.sleep(backoff)
@@ -211,13 +215,14 @@ class DeepSeekClient:
 
             if resp.status_code >= 500:
                 self.retries_5xx += 1
-                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                last_err = RuntimeError(f"HTTP {resp.status_code}: {redact(resp.text)[:300]}")
+                emit("deepseek_api", f"服务端异常，重试 · {last_err}", "WARN")
                 if attempt >= self.cfg.deepseek_max_retries:
                     raise last_err
                 await asyncio.sleep(min(16.0, (2 ** attempt) * 0.8 + random.uniform(0, 0.5)))
                 continue
 
-            raise RuntimeError(f"DeepSeek API HTTP {resp.status_code}: {resp.text[:500]}")
+            raise RuntimeError(f"DeepSeek API HTTP {resp.status_code}: {redact(resp.text)[:500]}")
 
         raise last_err or RuntimeError("DeepSeek API request failed")
 
@@ -229,6 +234,7 @@ class DeepSeekClient:
         priority: int = Priority.COARSE,
         cache_tag: str = "",
         use_cache: bool = True,
+        format_hint: str = "",
     ) -> Dict[str, Any]:
         """Call DeepSeek, validate JSON + anchors, retry once with error feedback if invalid."""
         cache_key = self._compute_cache_key(messages, cache_tag)
@@ -240,6 +246,10 @@ class DeepSeekClient:
                     self.cache_hits += 1
                     return cached
 
+        # Formatting reminders do not change detection rules or invalidate validated legacy responses.
+        if format_hint:
+            system = dict(messages[0], content=messages[0]["content"] + "\n" + format_hint)
+            messages = [system, *messages[1:]]
         cur_messages = list(messages)
         last_reason = "unknown"
         for val_attempt in range(2):
@@ -260,6 +270,7 @@ class DeepSeekClient:
             last_reason = reason
             if val_attempt == 0:
                 self.validation_retries += 1
+                emit("deepseek_api", f"校验失败，重试 · {reason}", "WARN")
                 cur_messages = list(messages) + [
                     {"role": "assistant", "content": raw_text},
                     {
@@ -271,4 +282,5 @@ class DeepSeekClient:
                     },
                 ]
 
+        emit("deepseek_api", f"{cache_tag} 重试后校验仍失败 · {last_reason}", "ERROR")
         raise ValidationExhaustedError(f"Validation failed after retry: {last_reason}")
