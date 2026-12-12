@@ -1,0 +1,15 @@
+# 测试视频（体积大，不入库）
+*.mp4
+*.mov
+*.mkv
+*.avi
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 压测产物（每次运行生成，含 report/charts/csv）
+benchmark_runs/
+
+# 分发压缩包
+*.zip
