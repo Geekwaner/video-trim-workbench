@@ -1,0 +1,134 @@
+# 商业信息视频裁剪流水线（2000 条/天）运行时配置
+# 业务规则与裁剪阈值以 remove-commerce-overlays/references/workflow.json 为单一事实来源（SSOT）
+
+paths:
+  workflow_ssot: "remove-commerce-overlays/references/workflow.json"
+  output_root: "runs"               # 可由环境变量 RCO_OUTPUT_DIR 覆盖
+  cache_root: ".cache/pipeline"     # API 响应缓存与 ASR 原始结果缓存
+
+deepseek:
+  base_url: "https://api.deepseek.com"
+  model: "deepseek-flash"           # 路由至 DeepSeek-V4.1-Flash 原生多模态
+  api_key_env: "DEEPSEEK_API_KEY"
+  max_concurrency: 100              # 官方账号级并发上限 2500，默认占 4%，可按需调至 150~300
+  max_starts_per_sec: 40            # 平滑起量限速，防止瞬时洪峰触发 429
+  timeout_sec: 90
+  max_retries: 5
+  temperature: 0.0
+  cache_enabled: true
+
+asr:
+  backend: "funasr"                 # funasr | faster_whisper
+  device: "auto"                    # auto (优先 cuda:0) | cuda:0 | cpu
+  cache_enabled: true
+  funasr:
+    model: "paraformer-zh"          # SeACo-Paraformer（原生词/句级时间戳 + 热词偏置）
+    vad_model: "fsmn-vad"
+    punc_model: "ct-punc"
+    max_single_segment_time: 30000
+    speech_noise_thres: 0.45        # 略低于默认 0.6，覆盖背景轻声人声
+    low_energy_fallback_thres: 0.30
+    batch_size_s: 60
+    hotwords:
+      - "小黄车"
+      - "购物车"
+      - "购物袋"
+      - "运费险"
+      - "退货运费险"
+      - "赠运费险"
+      - "退货邮费平台出"
+      - "到手价"
+      - "券后价"
+      - "原价"
+      - "现价"
+      - "零元购"
+      - "左下角"
+      - "下方链接"
+      - "下方下单"
+      - "链接在下面"
+      - "放在下面了"
+      - "左下角自己拍"
+  faster_whisper:
+    model: "small"
+    language: "zh"
+    vad_filter: true
+    vad_threshold: 0.35
+    initial_prompt: "小黄车，购物车，购物袋，链接在下面，左下角下单，到手价，券后价，原价，现价，块，元，运费险，退货运费险，赠运费险，退货邮费平台出。"
+  # v1.5.0 实战总结的同音误听提示词表（仅用于 Prompt 上下文提示，严禁直接当裁剪决策）
+  homophone_hints:
+    insurance_variants:
+      - "运费险"
+      - "运费贱"
+      - "运费鲜"
+      - "运费鞋"
+      - "运费嫌"
+      - "运辟鞋"
+      - "退货邮费平台出"
+    price_suffix_variants:
+      "酒": "9"
+      "久": "9"
+    cart_variants:
+      - "小黄车"
+      - "放在下面了"
+      - "放在小黄车了"
+      - "链接在下面"
+      - "下面拍"
+      - "左下角自己拍"
+      - "点下方下单"
+      - "点下方链接"
+      - "下方下单"
+      - "点下面购物袋下单"
+      - "左下角"
+
+vision:
+  early_exit_enabled: true
+  early_exit_samples: 5
+  coarse_fps: 1.5
+  scene_threshold: 0.10
+  overlay_watch_enabled: true
+  overlay_watch_fps: 12
+  overlay_watch_max_flash_ms: 1000
+  overlay_watch_min_changed_pixels: 10
+  dedup_enabled: true
+  dedup_max_span_ms: 1500
+  dedup_full_mse_thres: 12.0
+  dedup_corner_maxdiff_thres: 28.0
+  grid_portrait: "3x2"              # 竖屏默认 3x2（6 格），可由 --grid 覆盖做 1x1/2x2/3x2/4x2 评测
+  grid_landscape: "2x3"
+  cell_portrait: [360, 640]
+  cell_landscape: [540, 304]
+  header_height_px: 36              # 独立黑底白字顶部信息条高度（绝不遮挡视频四角）
+  divider_px: 6                     # 纯白格子分割线宽度
+  jpeg_quality: 88
+  refine_fps: 12
+  refine_window_pad_ms: 1000
+  refine_max_expands: 2
+  verify_splice_pad_ms: 1500
+  verify_splice_fps: 8
+  verify_full_fps: 0.5
+
+plan:
+  min_keep_segment_ms: 0            # 默认严格保持 0，不静默丢弃有效短片段
+  audio_silence_snap_ms: 150        # 音频切点优先吸附至 ±150ms 内的词间停顿中点
+  subtitle_policy: "drop_and_log"   # drop_and_log | strict_block
+
+render:
+  hwaccel: "discrete"               # discrete | auto | cpu
+  nvenc_max_slots: 8                # 消费卡 8；L4/A10 等数据中心卡可调至 12~16
+  fit_1080p: false                  # 可选等比降至 1080p（只降不升）
+  output_width: 0                   # 0 表示保持原分辨率
+  audio_edge_fade_ms: 8             # 内部拼接点音频微淡入淡出防爆音
+  cleanup_work_on_pass: true        # 复检通过后自动清理 _work/ 临时文件
+  subprocess_timeouts_sec:
+    probe: 15
+    extract: 120
+    segment: 90
+    concat: 60
+    decode: 90
+
+concurrency:
+  preprocess_workers: 6
+  asr_workers: 2
+  render_workers: 8
+  verify_workers: 6
+  min_free_disk_gb: 20

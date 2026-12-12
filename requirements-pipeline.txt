@@ -1,0 +1,18 @@
+# 商业信息视频裁剪流水线（Phase 1 原型）运行依赖（Python 3.10+ / 推荐 3.11）
+
+# 核心网络、图像处理、配置与系统监控
+httpx[http2]>=0.27
+Pillow>=10.0
+numpy>=1.24
+PyYAML>=6.0
+psutil>=5.9
+
+# 默认常驻 GPU 中文 ASR（FunASR / ModelScope）
+# 注意：在 NVIDIA GPU 机器上建议先按官网安装对应 CUDA 版本的 torch/torchaudio，再 pip install -r requirements-pipeline.txt
+funasr>=1.1
+modelscope>=1.18
+torch>=2.1
+torchaudio>=2.1
+
+# 可选备用 ASR 后端（仅当 config/pipeline.yaml 中 asr.backend=faster_whisper 时需要）
+# faster-whisper>=1.0
