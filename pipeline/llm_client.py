@@ -17,6 +17,8 @@ import json
 import os
 import random
 import re
+import socket
+import ssl
 import tempfile
 import time
 from pathlib import Path
@@ -36,6 +38,40 @@ class Priority:
 
 class ValidationExhaustedError(RuntimeError):
     """Raised when model JSON/anchor validation fails after retry."""
+
+
+class APIStatusError(RuntimeError):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def network_problem(exc: Exception) -> Tuple[str, bool]:
+    """Return a safe explanation and whether a probe can retry before sending its body."""
+    import httpx
+
+    cause = exc
+    for _ in range(8):
+        if isinstance(cause, ssl.SSLError) or "CERTIFICATE_VERIFY_FAILED" in str(cause):
+            return "TLS 握手或证书校验失败，请检查系统时间、证书和代理", False
+        if isinstance(cause, socket.gaierror):
+            return "域名解析失败，请检查接口地址与 DNS", False
+        if isinstance(cause, ConnectionRefusedError):
+            return "连接被拒绝，请检查接口地址、端口与代理", False
+        cause = cause.__cause__ or cause.__context__
+        if cause is None:
+            break
+    if isinstance(exc, httpx.ProxyError):
+        return "代理连接失败，请检查代理设置", False
+    if isinstance(exc, httpx.ConnectTimeout):
+        return "连接超时，请检查网络与代理", True
+    if isinstance(exc, httpx.ConnectError):
+        return "未能建立连接，请检查网络、接口地址与代理", True
+    if isinstance(exc, httpx.ReadTimeout):
+        return "等待响应超时，请求可能已送达", False
+    if isinstance(exc, httpx.TimeoutException):
+        return "请求超时", False
+    return "网络请求失败", False
 
 
 def _strip_code_fence(text: str) -> str:
@@ -181,7 +217,10 @@ class DeepSeekClient:
                 try:
                     resp = await self._client.post(self._endpoint, headers=headers, json=body)
                 except Exception as exc:
-                    emit("deepseek_api", f"网络异常 {exc}，重试 {attempt}/{self.cfg.deepseek_max_retries}", "WARN")
+                    reason, _ = network_problem(exc)
+                    retry = (f"，重试 {attempt + 1}/{self.cfg.deepseek_max_retries}"
+                             if attempt < self.cfg.deepseek_max_retries else "")
+                    emit("deepseek_api", f"{reason}（{type(exc).__name__}）{retry}", "WARN")
                     last_err = exc
                     self.retries_5xx += 1
                     if attempt >= self.cfg.deepseek_max_retries:
@@ -206,23 +245,23 @@ class DeepSeekClient:
                 backoff = float(retry_after) if (retry_after and retry_after.isdigit()) else min(
                     20.0, (2 ** attempt) + random.uniform(0.2, 1.0)
                 )
-                last_err = RuntimeError(f"HTTP 429: {redact(resp.text)[:300]}")
-                emit("deepseek_api", f"HTTP 429 · 重试退避 {backoff:.1f}s", "WARN")
+                last_err = APIStatusError(429, f"HTTP 429: {redact(resp.text)[:300]}")
                 if attempt >= self.cfg.deepseek_max_retries:
                     raise last_err
+                emit("deepseek_api", f"HTTP 429 · 重试退避 {backoff:.1f}s", "WARN")
                 await asyncio.sleep(backoff)
                 continue
 
             if resp.status_code >= 500:
                 self.retries_5xx += 1
-                last_err = RuntimeError(f"HTTP {resp.status_code}: {redact(resp.text)[:300]}")
-                emit("deepseek_api", f"服务端异常，重试 · {last_err}", "WARN")
+                last_err = APIStatusError(resp.status_code, f"HTTP {resp.status_code}: {redact(resp.text)[:300]}")
                 if attempt >= self.cfg.deepseek_max_retries:
                     raise last_err
+                emit("deepseek_api", f"服务端异常，重试 · HTTP {resp.status_code}", "WARN")
                 await asyncio.sleep(min(16.0, (2 ** attempt) * 0.8 + random.uniform(0, 0.5)))
                 continue
 
-            raise RuntimeError(f"DeepSeek API HTTP {resp.status_code}: {redact(resp.text)[:500]}")
+            raise APIStatusError(resp.status_code, f"DeepSeek API HTTP {resp.status_code}: {redact(resp.text)[:500]}")
 
         raise last_err or RuntimeError("DeepSeek API request failed")
 
@@ -235,6 +274,7 @@ class DeepSeekClient:
         cache_tag: str = "",
         use_cache: bool = True,
         format_hint: str = "",
+        retry_validation: bool = True,
     ) -> Dict[str, Any]:
         """Call DeepSeek, validate JSON + anchors, retry once with error feedback if invalid."""
         cache_key = self._compute_cache_key(messages, cache_tag)
@@ -267,6 +307,8 @@ class DeepSeekClient:
                     self._save_cache(cache_key, parsed)
                 return parsed
 
+            if not retry_validation:
+                raise ValidationExhaustedError(reason)
             last_reason = reason
             if val_attempt == 0:
                 self.validation_retries += 1

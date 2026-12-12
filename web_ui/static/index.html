@@ -50,8 +50,8 @@
 <div class="columns"><div><article><h2>DeepSeek API</h2>
 <label>API Key<div class="row"><input type="password" id="key" autocomplete="off" placeholder="请输入密钥"><button id="saveKey">保存密钥</button></div></label>
 <div id="apiFields" class="formgrid"></div>
-<p>官方账号并发上限 2,500 路。连通性测试使用已保存的配置。</p>
-<button id="testApi">测试连通性</button><p id="testResult"></p></article>
+<p>官方账号并发上限 2,500 路。连通性测试使用已保存的配置，会发送文本和测试图，可能产生费用。</p>
+<button id="testApi">测试连通性</button><div id="testResult" role="status"></div></article>
 <article><div class="heading"><h2>输出与渲染</h2><button id="checkOutput">检查写入权限</button></div>
 <div id="renderFields" class="formgrid"></div>
 <p id="outputStatus" role="status">检查时将创建缺失的目录，临时测试文件会自动清理。</p></article>

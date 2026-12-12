@@ -7,6 +7,8 @@ import importlib.util
 import io
 import json
 import os
+import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -250,6 +252,79 @@ class WorkbenchTests(unittest.TestCase):
             return response
 
         return request
+
+    def mock_probes(self, replies):
+        from httpx import AsyncClient, Response
+
+        def answer(data):
+            if isinstance(data, dict):
+                return Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
+            return data
+
+        with (
+            patch.dict(os.environ, DEEPSEEK_BASE_URL="http://127.0.0.1:1"),
+            patch.object(AsyncClient, "post", side_effect=[answer(r) for r in replies]) as post,
+            patch("web_ui.settings.asyncio.sleep"),
+            redirect_stdout(io.StringIO()) as stream,
+        ):
+            response = self.http()("/api/settings/test-api", body={})
+            self.assertEqual(response.status, 200)
+            result = json.loads(response.read())
+        self.assertNotIn(self.cfg.deepseek_api_key, stream.getvalue() + json.dumps(result))
+        self.assertNotIn("重试 0/0", stream.getvalue())
+        self.assertEqual(post.await_count, len(replies))
+        return result, [call.kwargs["json"]["messages"][0]["content"] for call in post.await_args_list]
+
+    def test_text_connect_error_retries_only_text(self):
+        import httpx
+
+        result, inputs = self.mock_probes([httpx.ConnectError(""), {"ok": True}, {"color": "red"}])
+        self.assertTrue(result["ok"])
+        self.assertIn("文本重试后成功", result["detail"])
+        self.assertEqual(result["checks"]["text_ok"]["attempts"], 2)
+        self.assertEqual(result["checks"]["vision_ok"]["attempts"], 1)
+        self.assertIsInstance(inputs[0], str)
+        self.assertEqual(inputs[0], inputs[1])
+        self.assertIsInstance(inputs[2], list)
+
+    def test_probe_network_failure_maintains_partial_result(self):
+        import httpx
+
+        result, _ = self.mock_probes(
+            [httpx.ConnectTimeout(""), httpx.ConnectError(""), {"color": "red"}]
+        )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["text_ok"])
+        self.assertTrue(result["vision_ok"])
+        self.assertIn("未能建立连接", result["detail"])
+        self.assertEqual(result["checks"]["text_ok"]["attempts"], 2)
+
+    def test_probe_does_not_resend_after_response_or_read_timeout(self):
+        import httpx
+
+        for failure, hint in (
+            (httpx.ReadTimeout(""), "等待响应超时"),
+            (httpx.Response(401, text=self.cfg.deepseek_api_key), "身份验证失败"),
+            (httpx.Response(429), "请求受限"),
+            (httpx.Response(522), "服务端异常"),
+            ({"color": "blue"}, "不符合检测要求"),
+        ):
+            with self.subTest(hint=hint):
+                result, _ = self.mock_probes([{"ok": True}, failure])
+                self.assertTrue(result["text_ok"])
+                self.assertFalse(result["vision_ok"])
+                self.assertIn(hint, result["detail"])
+                self.assertEqual(result["checks"]["vision_ok"]["attempts"], 1)
+
+    def test_probe_classifies_nested_connection_errors(self):
+        import httpx
+
+        for cause, hint in ((ssl.SSLCertVerificationError(), "证书"), (socket.gaierror(), "DNS")):
+            exc = httpx.ConnectError("")
+            exc.__cause__ = cause
+            result, _ = self.mock_probes([exc, {"color": "red"}])
+            self.assertIn(hint, result["detail"])
+            self.assertEqual(result["checks"]["text_ok"]["attempts"], 1)
 
     def test_http_permission_failure_is_reported_before_job_acceptance(self):
         request = self.http()

@@ -370,11 +370,23 @@ $('saveKey').onclick = async () => {
 };
 $('testApi').onclick = async () => {
   $('testApi').disabled = true;
-  $('testResult').textContent = '正在检测文本与视觉接口…';
+  const output = $('testResult');
+  output.textContent = '正在检测文本与视觉接口…';
   try {
     const r = await api('settings/test-api', {});
-    $('testResult').textContent = r.detail + ' · ' + r.model + ' · 文本 ' + (r.text_ok ? 'OK' : '失败') + ' · 视觉 ' + (
-      r.vision_ok ? 'OK' : '失败') + ' · RTT ' + r.rtt_ms + ' ms';
+    const results = Object.entries(r.checks || {});
+    output.textContent = (results.length ? r.model : r.detail) + ' · 总耗时 ' + r.rtt_ms + ' ms';
+    for (const [key, check] of results) {
+      const row = document.createElement('div');
+      const label = key === 'text_ok' ? '文本' : '视觉';
+      const status = check.ok ? '成功' : '失败';
+      row.className = check.ok ? 'success' : 'danger';
+      row.textContent = label + (check.attempts > 1 ? '重试后' : '') + status + ' · ' +
+        check.elapsed_ms + ' ms' + (check.error ? ' · ' + check.error : '');
+      output.append(row);
+    }
+  } catch (error) {
+    output.textContent = '无法完成检测 · ' + error.message;
   } finally {
     $('testApi').disabled = false
   }

@@ -88,6 +88,16 @@ button.link {
   color: var(--danger)
 }
 
+#testResult {
+  margin-top: 10px;
+  line-height: 1.8;
+  overflow-wrap: anywhere
+}
+
+#testResult .success {
+  color: var(--ok)
+}
+
 #outputStatus, #runOutputError, #env small {
   overflow-wrap: anywhere
 }
